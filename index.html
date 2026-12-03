@@ -377,6 +377,7 @@
               <button class="btn-toggle" data-layout="program_coverage" title="Program of Study core course offering coverage &amp; single-student schedule completability simulator">Program Coverage</button>
               <button class="btn-toggle" data-layout="efficiency" title="Enrollment efficiency, fill rates, low-enrolled alerts & FTES audit">Efficiency Audit</button>
               <button class="btn-toggle" data-layout="waitlist" title="Waitlist demand vs. open seat supply & capacity expansion audit">Waitlist Audit</button>
+              <button class="btn-toggle" data-layout="ztc" title="Program textbook cost audit: ZTC (Zero Cost), LCT (Low Cost), and Traditional offerings">ZTC / Textbook Cost</button>
             </div>
           </div>
         </div>
@@ -481,6 +482,11 @@
 
           <!-- Waitlist Demand & Seat Capacity Audit Dashboard (Shown in Waitlist mode) -->
           <div class="waitlist-coverage-container" id="waitlist-coverage-container" style="display:none;">
+            <!-- Dynamically populated via app.js -->
+          </div>
+
+          <!-- Program Textbook Cost (ZTC / LCT / Traditional) Audit Dashboard (Shown in ZTC mode) -->
+          <div class="ztc-coverage-container" id="ztc-coverage-container" style="display:none;">
             <!-- Dynamically populated via app.js -->
           </div>
 
