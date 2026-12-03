@@ -1141,6 +1141,15 @@ const appState = {
   waitlistModalityFilter: 'all', // 'all', 'Online', 'In-Person', 'Hybrid'
   waitlistSearchQuery: '',
   currentWaitlistAnalysis: null,
+  ztcSubLayout: 'room',        // Default ZTC grid view to Room View
+  ztcMetricMode: 'both',       // 'both', 'unique', 'sections'
+  ztcSortBy: 'unique_ztc_desc',// 'unique_ztc_desc', 'sec_ztc_desc', 'lct_desc', 'trad_desc', 'unscheduled_desc', 'title_asc'
+  ztcDegreeFilter: 'all',      // 'all', 'associate', 'certificate'
+  ztcSearchQuery: '',
+  ztcSelectedProgram: '',      // Selected Program ID for course-by-course breakdown
+  ztcCourseTab: 'all',         // 'all', 'trad_only', 'unscheduled', 'ztc', 'lct'
+  ztcSelectedCourse: '',       // Optional course filter within selected program for grid below
+  currentZtcAnalysis: null,
   programCoverageSubLayout: 'room',  // Default to Room View ('day', 'room')
   programCoverageActiveTab: 'chains',// 'chains', 'all', 'missing', 'scheduled', 'ge'
   programCoverageSelectedProgram: '',// Selected Program ID (e.g. 'S078 - Business Administration...')
@@ -1658,6 +1667,55 @@ function getLowEnrolledReason(sec) {
   return '';
 }
 
+/**
+ * Classifies a section's textbook cost status from Section Traits:
+ * - 'ZTC'  : Zero Textbook Cost ($0, ZTC, No Cost)
+ * - 'LCT'  : Low-Cost Textbook (<$50, LCT, Low Cost)
+ * - 'TRAD' : Traditional Cost (or Unknown / no textbook trait present)
+ * Priority: ZTC > LCT > TRAD
+ */
+function getSectionTextbookCostStatus(sec) {
+  if (!sec) return 'TRAD';
+  const traitsArr = Array.isArray(sec.sectionTraits) ? sec.sectionTraits : [];
+  const raw = String(sec.sectionTraitsRaw || '');
+  const combined = (traitsArr.join(' | ') + ' | ' + raw).toLowerCase();
+
+  if (!combined.trim()) return 'TRAD';
+
+  // ZTC (Zero Textbook Cost)
+  if (
+    combined.includes('zero textbook cost') ||
+    combined.includes('zero-cost') ||
+    combined.includes('zero cost') ||
+    combined.includes('($0)') ||
+    combined.includes('no cost textbook') ||
+    combined.includes('no-cost textbook') ||
+    combined.includes('free textbook') ||
+    /\bztc\b/.test(combined)
+  ) {
+    return 'ZTC';
+  }
+
+  // LCT (Low-Cost Textbook)
+  if (
+    combined.includes('low-cost textbook') ||
+    combined.includes('low cost textbook') ||
+    combined.includes('low-cost') ||
+    combined.includes('low cost') ||
+    combined.includes('<$50') ||
+    combined.includes('< $50') ||
+    combined.includes('<$40') ||
+    combined.includes('< $40') ||
+    /\blct\b/.test(combined) ||
+    /\bltc\b/.test(combined)
+  ) {
+    return 'LCT';
+  }
+
+  // Unknown or explicitly Traditional -> Traditional
+  return 'TRAD';
+}
+
 // --- 4. DATA NORMALIZATION & GROUPING LOGIC ---
 
 /**
@@ -1887,6 +1945,7 @@ function processRawDataset(rawData) {
         facultyName: String(row['Faculty Name'] || '').trim(),
         sectionTraits: traitsList,
         sectionTraitsRaw: row['Section Traits'] || '',
+        textbookCost: getSectionTextbookCostStatus({ sectionTraits: traitsList, sectionTraitsRaw: row['Section Traits'] || '' }),
         geAssociations: associations,
         gePatternAreaMap: patternAreaMap,
         generalEdPattern: Array.from(patternSet),
@@ -3159,6 +3218,36 @@ function applyFiltersAndRender() {
     filteredBlocks = filteredBlocks.filter(b => waitlistSecIds.has(b.parentSection.sectionUniqueId));
   }
 
+  // If in ZTC / Textbook Cost Audit view, analyze all programs and optionally slice grid to selected program/course
+  if (appState.layoutMode === 'ztc') {
+    const ztcAnalysis = analyzeProgramTextbookCosts(matchedSections);
+    appState.currentZtcAnalysis = ztcAnalysis;
+
+    if (appState.ztcSelectedProgram) {
+      const selectedProgStats = ztcAnalysis.programMap.get(appState.ztcSelectedProgram);
+      if (selectedProgStats) {
+        const targetSecIds = new Set();
+        const activeCourseTab = appState.ztcCourseTab || 'all';
+        const selectedCourseNorm = (appState.ztcSelectedCourse || '').toUpperCase();
+
+        selectedProgStats.courses.forEach(c => {
+          if (selectedCourseNorm && c.course !== selectedCourseNorm) return;
+          if (activeCourseTab === 'trad_only' && c.bestCostTier !== 'TRAD') return;
+          if (activeCourseTab === 'unscheduled' && c.isScheduled) return;
+          if (activeCourseTab === 'ztc' && !c.hasZtc) return;
+          if (activeCourseTab === 'lct' && !c.hasLct) return;
+          c.sections.forEach(s => targetSecIds.add(s.sectionUniqueId));
+        });
+
+        matchedSections = matchedSections.filter(s => targetSecIds.has(s.sectionUniqueId));
+        filteredBlocks = filteredBlocks.filter(b => targetSecIds.has(b.parentSection.sectionUniqueId));
+      } else {
+        appState.ztcSelectedProgram = '';
+        appState.ztcSelectedCourse = '';
+      }
+    }
+  }
+
   // REQUIREMENT 1: If Conflict Mode is active:
   if (appState.isConflictMode) {
     if (appState.conflictsOnly) {
@@ -3387,6 +3476,7 @@ function dispatchViewRender() {
   const efficiencyContainer = document.getElementById('efficiency-container');
   const programContainer = document.getElementById('program-coverage-container');
   const waitlistContainer = document.getElementById('waitlist-coverage-container');
+  const ztcContainer = document.getElementById('ztc-coverage-container');
 
   // If no sections are loaded yet, display prominent Step 1 upload hero
   if (appState.sections.length === 0) {
@@ -3399,30 +3489,29 @@ function dispatchViewRender() {
     if (efficiencyContainer) efficiencyContainer.style.display = 'none';
     if (programContainer) programContainer.style.display = 'none';
     if (waitlistContainer) waitlistContainer.style.display = 'none';
+    if (ztcContainer) ztcContainer.style.display = 'none';
     return;
   }
 
   // Hide welcome hero once data is loaded
   if (welcomeHero) welcomeHero.style.display = 'none';
 
+  // Hide all audit containers first (the active mode below will reveal its own)
+  if (geContainer) geContainer.style.display = 'none';
+  if (eveningContainer) eveningContainer.style.display = 'none';
+  if (fasttrackContainer) fasttrackContainer.style.display = 'none';
+  if (efficiencyContainer) efficiencyContainer.style.display = 'none';
+  if (programContainer) programContainer.style.display = 'none';
+  if (waitlistContainer) waitlistContainer.style.display = 'none';
+  if (ztcContainer) ztcContainer.style.display = 'none';
+
   if (appState.layoutMode === 'room') {
     if (standardGrid) standardGrid.style.display = 'none';
-    if (geContainer) geContainer.style.display = 'none';
-    if (eveningContainer) eveningContainer.style.display = 'none';
-    if (fasttrackContainer) fasttrackContainer.style.display = 'none';
-    if (efficiencyContainer) efficiencyContainer.style.display = 'none';
-    if (programContainer) programContainer.style.display = 'none';
-    if (waitlistContainer) waitlistContainer.style.display = 'none';
     if (stackedContainer) {
       stackedContainer.style.display = 'flex';
       renderStackedRoomMatrix();
     }
   } else if (appState.layoutMode === 'ge') {
-    if (eveningContainer) eveningContainer.style.display = 'none';
-    if (fasttrackContainer) fasttrackContainer.style.display = 'none';
-    if (efficiencyContainer) efficiencyContainer.style.display = 'none';
-    if (programContainer) programContainer.style.display = 'none';
-    if (waitlistContainer) waitlistContainer.style.display = 'none';
     if (geContainer) {
       geContainer.style.display = 'flex';
       renderGeCoverageDashboard();
@@ -3442,11 +3531,6 @@ function dispatchViewRender() {
       }
     }
   } else if (appState.layoutMode === 'evening') {
-    if (geContainer) geContainer.style.display = 'none';
-    if (fasttrackContainer) fasttrackContainer.style.display = 'none';
-    if (efficiencyContainer) efficiencyContainer.style.display = 'none';
-    if (programContainer) programContainer.style.display = 'none';
-    if (waitlistContainer) waitlistContainer.style.display = 'none';
     if (eveningContainer) {
       eveningContainer.style.display = 'flex';
       renderEveningCoverageDashboard();
@@ -3466,11 +3550,6 @@ function dispatchViewRender() {
       }
     }
   } else if (appState.layoutMode === 'fasttrack') {
-    if (geContainer) geContainer.style.display = 'none';
-    if (eveningContainer) eveningContainer.style.display = 'none';
-    if (efficiencyContainer) efficiencyContainer.style.display = 'none';
-    if (programContainer) programContainer.style.display = 'none';
-    if (waitlistContainer) waitlistContainer.style.display = 'none';
     if (fasttrackContainer) {
       fasttrackContainer.style.display = 'flex';
       renderFastTrackCoverageDashboard();
@@ -3490,11 +3569,6 @@ function dispatchViewRender() {
       }
     }
   } else if (appState.layoutMode === 'efficiency') {
-    if (geContainer) geContainer.style.display = 'none';
-    if (eveningContainer) eveningContainer.style.display = 'none';
-    if (fasttrackContainer) fasttrackContainer.style.display = 'none';
-    if (programContainer) programContainer.style.display = 'none';
-    if (waitlistContainer) waitlistContainer.style.display = 'none';
     if (efficiencyContainer) {
       efficiencyContainer.style.display = 'flex';
       renderEfficiencyDashboard();
@@ -3514,11 +3588,6 @@ function dispatchViewRender() {
       }
     }
   } else if (appState.layoutMode === 'program_coverage') {
-    if (geContainer) geContainer.style.display = 'none';
-    if (eveningContainer) eveningContainer.style.display = 'none';
-    if (fasttrackContainer) fasttrackContainer.style.display = 'none';
-    if (efficiencyContainer) efficiencyContainer.style.display = 'none';
-    if (waitlistContainer) waitlistContainer.style.display = 'none';
     if (programContainer) {
       programContainer.style.display = 'flex';
       renderProgramCoverageDashboard();
@@ -3538,11 +3607,6 @@ function dispatchViewRender() {
       }
     }
   } else if (appState.layoutMode === 'waitlist') {
-    if (geContainer) geContainer.style.display = 'none';
-    if (eveningContainer) eveningContainer.style.display = 'none';
-    if (fasttrackContainer) fasttrackContainer.style.display = 'none';
-    if (efficiencyContainer) efficiencyContainer.style.display = 'none';
-    if (programContainer) programContainer.style.display = 'none';
     if (waitlistContainer) {
       waitlistContainer.style.display = 'flex';
       renderWaitlistDashboard();
@@ -3561,14 +3625,27 @@ function dispatchViewRender() {
         renderStackedRoomMatrix();
       }
     }
+  } else if (appState.layoutMode === 'ztc') {
+    if (ztcContainer) {
+      ztcContainer.style.display = 'flex';
+      renderZtcDashboard();
+    }
+    // Swap grid below ZTC audit to either Day View or Room View (Default to Room View)
+    if (appState.ztcSubLayout === 'day') {
+      if (stackedContainer) stackedContainer.style.display = 'none';
+      if (standardGrid) {
+        standardGrid.style.display = 'grid';
+        renderScheduleGrid();
+      }
+    } else {
+      if (standardGrid) standardGrid.style.display = 'none';
+      if (stackedContainer) {
+        stackedContainer.style.display = 'flex';
+        renderStackedRoomMatrix();
+      }
+    }
   } else {
     // Default 'day' view
-    if (geContainer) geContainer.style.display = 'none';
-    if (eveningContainer) eveningContainer.style.display = 'none';
-    if (fasttrackContainer) fasttrackContainer.style.display = 'none';
-    if (efficiencyContainer) efficiencyContainer.style.display = 'none';
-    if (programContainer) programContainer.style.display = 'none';
-    if (waitlistContainer) waitlistContainer.style.display = 'none';
     if (stackedContainer) stackedContainer.style.display = 'none';
     if (standardGrid) {
       standardGrid.style.display = 'grid';
@@ -3684,6 +3761,10 @@ function renderScheduleGrid() {
         appState.efficiencySubLayout = 'room';
       } else if (appState.layoutMode === 'program_coverage') {
         appState.programCoverageSubLayout = 'room';
+      } else if (appState.layoutMode === 'waitlist') {
+        appState.waitlistSubLayout = 'room';
+      } else if (appState.layoutMode === 'ztc') {
+        appState.ztcSubLayout = 'room';
       } else {
         appState.layoutMode = 'room';
         updateLayoutButtonUI('room');
@@ -9015,6 +9096,764 @@ function renderWaitlistDashboard() {
   container.appendChild(createDashboardGridViewBar('waitlistSubLayout', 'Waitlist Demand Audit'));
 }
 
+// ==============================================================================================
+// 11.7 PROGRAM TEXTBOOK COST (ZTC / LCT / TRADITIONAL) AUDIT SUBSYSTEM
+// ==============================================================================================
+
+/**
+ * Evaluates all active programs against the currently filtered schedule sections to compute
+ * Zero Textbook Cost (ZTC), Low-Cost Textbook (LCT), and Traditional Cost (TRAD) metrics
+ * both by Unique Required Classes and by Total Scheduled Sections, plus course-level breakdowns
+ * and unscheduled (missing) course detection.
+ */
+function analyzeProgramTextbookCosts(matchedSections) {
+  const courseSecMap = new Map();
+  let overallZtc = 0;
+  let overallLct = 0;
+  let overallTrad = 0;
+
+  (matchedSections || []).forEach(sec => {
+    const cost = sec.textbookCost || getSectionTextbookCostStatus(sec);
+    sec.textbookCost = cost;
+    if (cost === 'ZTC') overallZtc++;
+    else if (cost === 'LCT') overallLct++;
+    else overallTrad++;
+
+    const cKey = String(sec.course || '').trim().toUpperCase();
+    if (!cKey) return;
+    if (!courseSecMap.has(cKey)) courseSecMap.set(cKey, []);
+    courseSecMap.get(cKey).push(sec);
+  });
+
+  const programStatsList = [];
+  const programMap = new Map();
+  const activeProgFilter = appState.filters.program;
+
+  if (appState.programs && appState.programs.size > 0) {
+    appState.programs.forEach(prog => {
+      if (activeProgFilter && activeProgFilter.size > 0 && !activeProgFilter.has(prog.id)) return;
+
+      const requiredCourses = Array.from(prog.courses || []).sort();
+      const totalRequired = requiredCourses.length;
+      if (totalRequired === 0) return;
+
+      let scheduledCourseCount = 0;
+      let uniqueZtcCount = 0;
+      let uniqueLctBestCount = 0;
+      let uniqueLctAnyCount = 0;
+      let uniqueTradOnlyCount = 0;
+      let uniqueTradAnyCount = 0;
+
+      // Track deduplicated sections across all required courses in this program
+      const seenProgramSecIds = new Set();
+      let secZtcCount = 0;
+      let secLctCount = 0;
+      let secTradCount = 0;
+
+      const courseDetails = requiredCourses.map(reqCourse => {
+        const secs = getMatchingScheduledSectionsForProgramCourse(reqCourse, courseSecMap);
+        const totalSecs = secs.length;
+        const isScheduled = totalSecs > 0;
+
+        let cZtc = 0;
+        let cLct = 0;
+        let cTrad = 0;
+        let courseTitle = '';
+
+        secs.forEach(s => {
+          const status = s.textbookCost || getSectionTextbookCostStatus(s);
+          if (status === 'ZTC') cZtc++;
+          else if (status === 'LCT') cLct++;
+          else cTrad++;
+          if (!courseTitle && s.title) courseTitle = s.title;
+
+          if (!seenProgramSecIds.has(s.sectionUniqueId)) {
+            seenProgramSecIds.add(s.sectionUniqueId);
+            if (status === 'ZTC') secZtcCount++;
+            else if (status === 'LCT') secLctCount++;
+            else secTradCount++;
+          }
+        });
+
+        const hasZtc = cZtc > 0;
+        const hasLct = cLct > 0;
+        const hasTrad = cTrad > 0;
+
+        let bestCostTier = 'UNSCHEDULED';
+        if (isScheduled) {
+          scheduledCourseCount++;
+          if (hasZtc) {
+            bestCostTier = 'ZTC';
+            uniqueZtcCount++;
+          } else if (hasLct) {
+            bestCostTier = 'LCT';
+            uniqueLctBestCount++;
+          } else {
+            bestCostTier = 'TRAD';
+            uniqueTradOnlyCount++;
+          }
+          if (hasLct) uniqueLctAnyCount++;
+          if (hasTrad) uniqueTradAnyCount++;
+        }
+
+        return {
+          course: reqCourse,
+          title: courseTitle,
+          isScheduled,
+          sections: secs,
+          totalSections: totalSecs,
+          ztcCount: cZtc,
+          lctCount: cLct,
+          tradCount: cTrad,
+          ztcPct: isScheduled ? (cZtc / totalSecs) * 100 : 0,
+          lctPct: isScheduled ? (cLct / totalSecs) * 100 : 0,
+          tradPct: isScheduled ? (cTrad / totalSecs) * 100 : 0,
+          hasZtc,
+          hasLct,
+          hasTrad,
+          bestCostTier
+        };
+      });
+
+      const unscheduledCourseCount = totalRequired - scheduledCourseCount;
+      const totalSections = seenProgramSecIds.size;
+
+      const stat = {
+        id: prog.id,
+        code: prog.code,
+        title: prog.title,
+        isAssociate: prog.isAssociate,
+        totalRequired,
+        scheduledCourseCount,
+        unscheduledCourseCount,
+        unscheduledPct: (unscheduledCourseCount / totalRequired) * 100,
+        // Unique classes percentages (denominator = totalRequired)
+        uniqueZtcCount,
+        uniqueZtcPct: (uniqueZtcCount / totalRequired) * 100,
+        uniqueLctBestCount,
+        uniqueLctBestPct: (uniqueLctBestCount / totalRequired) * 100,
+        uniqueLctAnyCount,
+        uniqueLctAnyPct: (uniqueLctAnyCount / totalRequired) * 100,
+        uniqueTradOnlyCount,
+        uniqueTradOnlyPct: (uniqueTradOnlyCount / totalRequired) * 100,
+        uniqueTradAnyCount,
+        // Sections percentages (denominator = totalSections)
+        totalSections,
+        secZtcCount,
+        secLctCount,
+        secTradCount,
+        secZtcPct: totalSections > 0 ? (secZtcCount / totalSections) * 100 : 0,
+        secLctPct: totalSections > 0 ? (secLctCount / totalSections) * 100 : 0,
+        secTradPct: totalSections > 0 ? (secTradCount / totalSections) * 100 : 0,
+        courses: courseDetails
+      };
+
+      programStatsList.push(stat);
+      programMap.set(prog.id, stat);
+    });
+  }
+
+  // Default sort: descending by ZTC % (unique classes), then section ZTC %, then unique ZTC count, then title
+  programStatsList.sort((a, b) => {
+    if (Math.abs(b.uniqueZtcPct - a.uniqueZtcPct) > 0.01) return b.uniqueZtcPct - a.uniqueZtcPct;
+    if (Math.abs(b.secZtcPct - a.secZtcPct) > 0.01) return b.secZtcPct - a.secZtcPct;
+    if (b.uniqueZtcCount !== a.uniqueZtcCount) return b.uniqueZtcCount - a.uniqueZtcCount;
+    return a.title.localeCompare(b.title);
+  });
+
+  const overallTotalSections = overallZtc + overallLct + overallTrad;
+  const fullZtcProgramsCount = programStatsList.filter(p => p.totalRequired > 0 && p.uniqueZtcCount === p.totalRequired).length;
+  const highZtcProgramsCount = programStatsList.filter(p => p.uniqueZtcPct >= 75).length;
+
+  return {
+    programs: programStatsList,
+    programMap,
+    overallTotalSections,
+    overallZtc,
+    overallLct,
+    overallTrad,
+    overallZtcPct: overallTotalSections > 0 ? (overallZtc / overallTotalSections) * 100 : 0,
+    overallLctPct: overallTotalSections > 0 ? (overallLct / overallTotalSections) * 100 : 0,
+    overallTradPct: overallTotalSections > 0 ? (overallTrad / overallTotalSections) * 100 : 0,
+    fullZtcProgramsCount,
+    highZtcProgramsCount
+  };
+}
+
+/**
+ * Exports the current Program Textbook Cost (ZTC / LCT / Traditional) analysis table as CSV.
+ */
+function exportZtcAuditCsv(analysis) {
+  if (!analysis || !analysis.programs || analysis.programs.length === 0) {
+    showToast('No program textbook cost data to export.');
+    setTimeout(hideToast, 2500);
+    return;
+  }
+
+  const headers = [
+    'Program Code', 'Program Title', 'Degree Type', 'Required Courses', 'Scheduled Courses', 'Not Scheduled Courses', 'Not Scheduled %',
+    'Unique Classes ZTC Count', 'Unique Classes ZTC %', 'Unique Classes LCT (No ZTC) Count', 'Unique Classes LCT (No ZTC) %',
+    'Unique Classes Trad Only Count', 'Unique Classes Trad Only %',
+    'Total Sections', 'Sections ZTC Count', 'Sections ZTC %', 'Sections LCT Count', 'Sections LCT %', 'Sections Trad Count', 'Sections Trad %',
+    'Traditional-Only Courses (No ZTC/LCT)', 'Not Scheduled Courses List'
+  ];
+
+  const rows = analysis.programs.map(p => {
+    const tradOnlyList = p.courses.filter(c => c.bestCostTier === 'TRAD').map(c => c.course).join('; ');
+    const missingList = p.courses.filter(c => !c.isScheduled).map(c => c.course).join('; ');
+    return [
+      `"${p.code}"`,
+      `"${(p.title || '').replace(/"/g, '""')}"`,
+      `"${p.isAssociate ? 'Associate Degree' : 'Certificate'}"`,
+      p.totalRequired,
+      p.scheduledCourseCount,
+      p.unscheduledCourseCount,
+      `"${p.unscheduledPct.toFixed(1)}%"`,
+      p.uniqueZtcCount,
+      `"${p.uniqueZtcPct.toFixed(1)}%"`,
+      p.uniqueLctBestCount,
+      `"${p.uniqueLctBestPct.toFixed(1)}%"`,
+      p.uniqueTradOnlyCount,
+      `"${p.uniqueTradOnlyPct.toFixed(1)}%"`,
+      p.totalSections,
+      p.secZtcCount,
+      `"${p.secZtcPct.toFixed(1)}%"`,
+      p.secLctCount,
+      `"${p.secLctPct.toFixed(1)}%"`,
+      p.secTradCount,
+      `"${p.secTradPct.toFixed(1)}%"`,
+      `"${tradOnlyList}"`,
+      `"${missingList}"`
+    ].join(',');
+  });
+
+  const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows].join('\n');
+  const link = document.createElement('a');
+  link.setAttribute('href', encodeURI(csvContent));
+  const termSuffix = appState.filters.term ? `_${appState.filters.term.replace('/', '-')}` : '';
+  const locSuffix = appState.filters.location ? `_${appState.filters.location.replace(/\s+/g, '_')}` : '';
+  link.setAttribute('download', `Chaffey_Program_ZTC_Audit${locSuffix}${termSuffix}_${new Date().toISOString().slice(0, 10)}.csv`);
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+
+/**
+ * Renders the Program Textbook Cost (ZTC / LCT / Traditional) Audit Dashboard.
+ */
+function renderZtcDashboard() {
+  const container = document.getElementById('ztc-coverage-container');
+  if (!container) return;
+
+  const analysis = appState.currentZtcAnalysis || analyzeProgramTextbookCosts(appState.filteredSections);
+  container.innerHTML = '';
+
+  const termStr = appState.filters.term || 'All Terms';
+  const locStr = appState.filters.location || 'District-Wide (All Campuses)';
+  const metricMode = appState.ztcMetricMode || 'both';
+  const sortBy = appState.ztcSortBy || 'unique_ztc_desc';
+  const degreeFilter = appState.ztcDegreeFilter || 'all';
+
+  // 1. Header
+  const header = document.createElement('div');
+  header.className = 'ztc-header';
+  header.innerHTML = `
+    <div class="ztc-title-group">
+      <h2>
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+        Program Textbook Cost Audit (ZTC / LCT / Traditional)
+      </h2>
+      <p>
+        Evaluates Zero Textbook Cost (<strong>ZTC</strong>), Low-Cost Textbook (<strong>LCT</strong>), and <strong>Traditional</strong> (including unknown) offerings from Section Traits for <strong>${locStr}</strong> (${termStr}).
+      </p>
+    </div>
+    <div class="ztc-header-actions">
+      <div class="btn-sub-toggle-group" id="ztc-metric-mode-group" title="Toggle how percentages are displayed in the ranking table">
+        <button type="button" class="btn-sub-layout-toggle ${metricMode === 'both' ? 'active' : ''}" data-metric="both">Both Metrics</button>
+        <button type="button" class="btn-sub-layout-toggle ${metricMode === 'unique' ? 'active' : ''}" data-metric="unique">Unique Classes %</button>
+        <button type="button" class="btn-sub-layout-toggle ${metricMode === 'sections' ? 'active' : ''}" data-metric="sections">Sections %</button>
+      </div>
+      <button type="button" class="btn btn-sm btn-outline" id="btn-export-ztc-csv" title="Download program ZTC/LCT/Traditional audit as CSV">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        Export CSV
+      </button>
+    </div>
+  `;
+  container.appendChild(header);
+
+  header.querySelectorAll('#ztc-metric-mode-group .btn-sub-layout-toggle').forEach(btn => {
+    btn.addEventListener('click', () => {
+      appState.ztcMetricMode = btn.getAttribute('data-metric');
+      if (appState.ztcMetricMode === 'sections' && appState.ztcSortBy === 'unique_ztc_desc') {
+        appState.ztcSortBy = 'sec_ztc_desc';
+      } else if (appState.ztcMetricMode === 'unique' && appState.ztcSortBy === 'sec_ztc_desc') {
+        appState.ztcSortBy = 'unique_ztc_desc';
+      }
+      renderZtcDashboard();
+    });
+  });
+
+  header.querySelector('#btn-export-ztc-csv')?.addEventListener('click', () => exportZtcAuditCsv(analysis));
+
+  // Guard if no program curriculum data is loaded
+  if (!appState.programs || appState.programs.size === 0) {
+    const emptyBox = document.createElement('div');
+    emptyBox.className = 'ztc-empty-state';
+    emptyBox.innerHTML = `
+      <strong>No Active Program Curriculum Data Loaded</strong>
+      <p>Upload a <code>Program Summary*.csv</code> file to evaluate program-level ZTC, LCT, and Traditional textbook offerings.</p>
+    `;
+    container.appendChild(emptyBox);
+    container.appendChild(createDashboardGridViewBar('ztcSubLayout', 'ZTC / Textbook Cost Audit'));
+    return;
+  }
+
+  // 2. Executive KPI Summary Bar
+  const kpiBar = document.createElement('div');
+  kpiBar.className = 'ztc-kpi-bar';
+  kpiBar.innerHTML = `
+    <div class="ztc-kpi-card kpi-programs">
+      <div class="ztc-kpi-label">Programs Audited</div>
+      <div class="ztc-kpi-value">${analysis.programs.length}</div>
+      <div class="ztc-kpi-sub">${analysis.fullZtcProgramsCount} at 100% ZTC · ${analysis.highZtcProgramsCount} at ≥75% ZTC</div>
+    </div>
+    <div class="ztc-kpi-card kpi-ztc">
+      <div class="ztc-kpi-label">ZTC Sections (Zero Cost)</div>
+      <div class="ztc-kpi-value" style="color: #059669;">${Math.round(analysis.overallZtcPct)}%</div>
+      <div class="ztc-kpi-sub">${analysis.overallZtc.toLocaleString()} of ${analysis.overallTotalSections.toLocaleString()} sections</div>
+    </div>
+    <div class="ztc-kpi-card kpi-lct">
+      <div class="ztc-kpi-label">LCT Sections (Low Cost)</div>
+      <div class="ztc-kpi-value" style="color: #0284c7;">${Math.round(analysis.overallLctPct)}%</div>
+      <div class="ztc-kpi-sub">${analysis.overallLct.toLocaleString()} of ${analysis.overallTotalSections.toLocaleString()} sections</div>
+    </div>
+    <div class="ztc-kpi-card kpi-trad">
+      <div class="ztc-kpi-label">Traditional / Unknown</div>
+      <div class="ztc-kpi-value" style="color: #d97706;">${Math.round(analysis.overallTradPct)}%</div>
+      <div class="ztc-kpi-sub">${analysis.overallTrad.toLocaleString()} of ${analysis.overallTotalSections.toLocaleString()} sections</div>
+    </div>
+  `;
+  container.appendChild(kpiBar);
+
+  // 3. Selected Program Course-by-Course Breakdown Panel (if a program is selected)
+  const selectedProg = appState.ztcSelectedProgram ? analysis.programMap.get(appState.ztcSelectedProgram) : null;
+  if (selectedProg) {
+    const detailPanel = document.createElement('div');
+    detailPanel.className = 'ztc-detail-panel';
+    detailPanel.id = 'ztc-detail-panel';
+
+    const activeCourseTab = appState.ztcCourseTab || 'all';
+    const selectedCourseNorm = (appState.ztcSelectedCourse || '').toUpperCase();
+
+    const tradOnlyCourses = selectedProg.courses.filter(c => c.bestCostTier === 'TRAD');
+    const unscheduledCourses = selectedProg.courses.filter(c => !c.isScheduled);
+    const ztcCourses = selectedProg.courses.filter(c => c.hasZtc);
+    const lctCourses = selectedProg.courses.filter(c => c.hasLct);
+
+    let visibleCourses = selectedProg.courses;
+    if (activeCourseTab === 'trad_only') visibleCourses = tradOnlyCourses;
+    else if (activeCourseTab === 'unscheduled') visibleCourses = unscheduledCourses;
+    else if (activeCourseTab === 'ztc') visibleCourses = ztcCourses;
+    else if (activeCourseTab === 'lct') visibleCourses = lctCourses;
+
+    // Sort courses: Traditional-only gaps first, then Not Scheduled, then LCT-only, then ZTC (or alphabetical within group)
+    const tierOrder = { TRAD: 0, UNSCHEDULED: 1, LCT: 2, ZTC: 3 };
+    visibleCourses = [...visibleCourses].sort((a, b) => {
+      if (activeCourseTab === 'all') {
+        const d = (tierOrder[a.bestCostTier] ?? 9) - (tierOrder[b.bestCostTier] ?? 9);
+        if (d !== 0) return d;
+      }
+      return a.course.localeCompare(b.course);
+    });
+
+    const courseRowsHtml = visibleCourses.length === 0
+      ? `<tr><td colspan="7" style="text-align:center; padding:24px; color:var(--text-muted);">No required courses match this filter tab.</td></tr>`
+      : visibleCourses.map(c => {
+          const isCourseSelected = selectedCourseNorm && selectedCourseNorm === c.course;
+          let statusBadge = '';
+          let rowClass = '';
+          if (!c.isScheduled) {
+            statusBadge = `<span class="ztc-status-badge status-unscheduled">Not Scheduled</span>`;
+            rowClass = 'ztc-row-unscheduled';
+          } else if (c.bestCostTier === 'TRAD') {
+            statusBadge = `<span class="ztc-status-badge status-trad-gap">No ZTC / LCT (Trad Only)</span>`;
+            rowClass = 'ztc-row-trad-gap';
+          } else if (c.bestCostTier === 'LCT') {
+            statusBadge = `<span class="ztc-status-badge status-lct">LCT Available (No ZTC)</span>`;
+          } else {
+            statusBadge = `<span class="ztc-status-badge status-ztc">ZTC Available</span>`;
+          }
+
+          const distBarHtml = c.isScheduled
+            ? `<div class="ztc-stacked-bar" title="ZTC: ${Math.round(c.ztcPct)}% | LCT: ${Math.round(c.lctPct)}% | Traditional: ${Math.round(c.tradPct)}%">
+                 ${c.ztcPct > 0 ? `<div class="ztc-bar-seg seg-ztc" style="width:${c.ztcPct.toFixed(1)}%"></div>` : ''}
+                 ${c.lctPct > 0 ? `<div class="ztc-bar-seg seg-lct" style="width:${c.lctPct.toFixed(1)}%"></div>` : ''}
+                 ${c.tradPct > 0 ? `<div class="ztc-bar-seg seg-trad" style="width:${c.tradPct.toFixed(1)}%"></div>` : ''}
+               </div>`
+            : `<div class="ztc-stacked-bar bar-empty" title="Not scheduled in current filter scope"></div>`;
+
+          return `
+            <tr class="ztc-course-row ${rowClass} ${isCourseSelected ? 'ztc-row-active' : ''}" data-course="${c.course}" data-scheduled="${c.isScheduled ? '1' : '0'}">
+              <td>
+                <div class="ztc-course-code">${c.course}</div>
+                ${c.title ? `<div class="ztc-course-title">${c.title}</div>` : ''}
+              </td>
+              <td>${statusBadge}</td>
+              <td style="text-align:center; font-weight:700; font-family:var(--font-mono);">${c.totalSections}</td>
+              <td class="ztc-num-cell cell-ztc">
+                ${c.isScheduled ? `<strong>${Math.round(c.ztcPct)}%</strong> <span class="ztc-frac">(${c.ztcCount}/${c.totalSections})</span>` : '<span class="ztc-muted">—</span>'}
+              </td>
+              <td class="ztc-num-cell cell-lct">
+                ${c.isScheduled ? `<strong>${Math.round(c.lctPct)}%</strong> <span class="ztc-frac">(${c.lctCount}/${c.totalSections})</span>` : '<span class="ztc-muted">—</span>'}
+              </td>
+              <td class="ztc-num-cell cell-trad">
+                ${c.isScheduled ? `<strong>${Math.round(c.tradPct)}%</strong> <span class="ztc-frac">(${c.tradCount}/${c.totalSections})</span>` : '<span class="ztc-muted">—</span>'}
+              </td>
+              <td style="min-width:120px;">${distBarHtml}</td>
+            </tr>
+          `;
+        }).join('');
+
+    detailPanel.innerHTML = `
+      <div class="ztc-detail-header">
+        <div>
+          <div class="ztc-detail-eyebrow">
+            <span class="ztc-prog-code-pill">${selectedProg.code}</span>
+            <span class="ztc-degree-pill">${selectedProg.isAssociate ? 'Associate Degree' : 'Certificate'}</span>
+            <span class="ztc-req-pill">${selectedProg.totalRequired} Required Classes · ${selectedProg.totalSections} Sections</span>
+          </div>
+          <h3 class="ztc-detail-title">${selectedProg.title}</h3>
+        </div>
+        <div class="ztc-detail-actions">
+          ${selectedCourseNorm ? `<button type="button" class="btn btn-sm btn-outline" id="btn-ztc-clear-course">Showing ${selectedCourseNorm} in Grid &times;</button>` : ''}
+          <button type="button" class="btn btn-sm btn-outline" id="btn-ztc-close-detail">Close Breakdown &times;</button>
+        </div>
+      </div>
+
+      <div class="ztc-dual-summary-grid">
+        <div class="ztc-summary-box">
+          <div class="ztc-summary-box-title">Unique Required Classes (${selectedProg.totalRequired} Total)</div>
+          <div class="ztc-summary-pills">
+            <span class="ztc-metric-pill pill-ztc"><strong>${Math.round(selectedProg.uniqueZtcPct)}%</strong> ZTC (${selectedProg.uniqueZtcCount}/${selectedProg.totalRequired})</span>
+            <span class="ztc-metric-pill pill-lct"><strong>${Math.round(selectedProg.uniqueLctBestPct)}%</strong> LCT Only (${selectedProg.uniqueLctBestCount}/${selectedProg.totalRequired})</span>
+            <span class="ztc-metric-pill pill-trad"><strong>${Math.round(selectedProg.uniqueTradOnlyPct)}%</strong> Trad Only (${selectedProg.uniqueTradOnlyCount}/${selectedProg.totalRequired})</span>
+            <span class="ztc-metric-pill pill-missing"><strong>${Math.round(selectedProg.unscheduledPct)}%</strong> Not Scheduled (${selectedProg.unscheduledCourseCount}/${selectedProg.totalRequired})</span>
+          </div>
+          <div class="ztc-stacked-bar ztc-stacked-bar-lg">
+            ${selectedProg.uniqueZtcPct > 0 ? `<div class="ztc-bar-seg seg-ztc" style="width:${selectedProg.uniqueZtcPct.toFixed(1)}%" title="ZTC: ${selectedProg.uniqueZtcCount}/${selectedProg.totalRequired}"></div>` : ''}
+            ${selectedProg.uniqueLctBestPct > 0 ? `<div class="ztc-bar-seg seg-lct" style="width:${selectedProg.uniqueLctBestPct.toFixed(1)}%" title="LCT Only: ${selectedProg.uniqueLctBestCount}/${selectedProg.totalRequired}"></div>` : ''}
+            ${selectedProg.uniqueTradOnlyPct > 0 ? `<div class="ztc-bar-seg seg-trad" style="width:${selectedProg.uniqueTradOnlyPct.toFixed(1)}%" title="Traditional Only: ${selectedProg.uniqueTradOnlyCount}/${selectedProg.totalRequired}"></div>` : ''}
+            ${selectedProg.unscheduledPct > 0 ? `<div class="ztc-bar-seg seg-missing" style="width:${selectedProg.unscheduledPct.toFixed(1)}%" title="Not Scheduled: ${selectedProg.unscheduledCourseCount}/${selectedProg.totalRequired}"></div>` : ''}
+          </div>
+        </div>
+
+        <div class="ztc-summary-box">
+          <div class="ztc-summary-box-title">All Scheduled Sections (${selectedProg.totalSections} Total)</div>
+          <div class="ztc-summary-pills">
+            <span class="ztc-metric-pill pill-ztc"><strong>${Math.round(selectedProg.secZtcPct)}%</strong> ZTC (${selectedProg.secZtcCount}/${selectedProg.totalSections})</span>
+            <span class="ztc-metric-pill pill-lct"><strong>${Math.round(selectedProg.secLctPct)}%</strong> LCT (${selectedProg.secLctCount}/${selectedProg.totalSections})</span>
+            <span class="ztc-metric-pill pill-trad"><strong>${Math.round(selectedProg.secTradPct)}%</strong> Traditional (${selectedProg.secTradCount}/${selectedProg.totalSections})</span>
+          </div>
+          <div class="ztc-stacked-bar ztc-stacked-bar-lg">
+            ${selectedProg.secZtcPct > 0 ? `<div class="ztc-bar-seg seg-ztc" style="width:${selectedProg.secZtcPct.toFixed(1)}%" title="ZTC Sections: ${selectedProg.secZtcCount}/${selectedProg.totalSections}"></div>` : ''}
+            ${selectedProg.secLctPct > 0 ? `<div class="ztc-bar-seg seg-lct" style="width:${selectedProg.secLctPct.toFixed(1)}%" title="LCT Sections: ${selectedProg.secLctCount}/${selectedProg.totalSections}"></div>` : ''}
+            ${selectedProg.secTradPct > 0 ? `<div class="ztc-bar-seg seg-trad" style="width:${selectedProg.secTradPct.toFixed(1)}%" title="Traditional Sections: ${selectedProg.secTradCount}/${selectedProg.totalSections}"></div>` : ''}
+          </div>
+        </div>
+      </div>
+
+      <div class="ztc-course-tabs">
+        <button type="button" class="ztc-tab-btn ${activeCourseTab === 'all' ? 'active' : ''}" data-ctab="all">
+          All Required <span class="ztc-tab-count">${selectedProg.totalRequired}</span>
+        </button>
+        <button type="button" class="ztc-tab-btn tab-trad ${activeCourseTab === 'trad_only' ? 'active' : ''}" data-ctab="trad_only">
+          No ZTC / LCT (Trad Only) <span class="ztc-tab-count">${tradOnlyCourses.length}</span>
+        </button>
+        <button type="button" class="ztc-tab-btn tab-missing ${activeCourseTab === 'unscheduled' ? 'active' : ''}" data-ctab="unscheduled">
+          Not Scheduled <span class="ztc-tab-count">${unscheduledCourses.length}</span>
+        </button>
+        <button type="button" class="ztc-tab-btn tab-ztc ${activeCourseTab === 'ztc' ? 'active' : ''}" data-ctab="ztc">
+          Has ZTC <span class="ztc-tab-count">${ztcCourses.length}</span>
+        </button>
+        <button type="button" class="ztc-tab-btn tab-lct ${activeCourseTab === 'lct' ? 'active' : ''}" data-ctab="lct">
+          Has LCT <span class="ztc-tab-count">${lctCourses.length}</span>
+        </button>
+      </div>
+
+      <div class="ztc-table-scroll">
+        <table class="ztc-course-table">
+          <thead>
+            <tr>
+              <th>Required Course</th>
+              <th>Textbook Status</th>
+              <th style="text-align:center;">Sections</th>
+              <th>ZTC Offerings</th>
+              <th>LCT Offerings</th>
+              <th>Traditional Offerings</th>
+              <th>Cost Split</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${courseRowsHtml}
+          </tbody>
+        </table>
+      </div>
+      <div class="ztc-detail-hint">Tip: Click any scheduled course row to isolate its sections in the schedule grid below.</div>
+    `;
+
+    container.appendChild(detailPanel);
+
+    detailPanel.querySelector('#btn-ztc-close-detail')?.addEventListener('click', () => {
+      appState.ztcSelectedProgram = '';
+      appState.ztcSelectedCourse = '';
+      appState.ztcCourseTab = 'all';
+      applyFiltersAndRender();
+    });
+
+    detailPanel.querySelector('#btn-ztc-clear-course')?.addEventListener('click', () => {
+      appState.ztcSelectedCourse = '';
+      applyFiltersAndRender();
+    });
+
+    detailPanel.querySelectorAll('.ztc-tab-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        appState.ztcCourseTab = btn.getAttribute('data-ctab');
+        appState.ztcSelectedCourse = '';
+        applyFiltersAndRender();
+      });
+    });
+
+    detailPanel.querySelectorAll('.ztc-course-row[data-scheduled="1"]').forEach(row => {
+      row.addEventListener('click', () => {
+        const course = row.getAttribute('data-course');
+        appState.ztcSelectedCourse = (appState.ztcSelectedCourse === course) ? '' : course;
+        applyFiltersAndRender();
+      });
+    });
+  }
+
+  // 4. All-Programs Ranking Table Card
+  const tableCard = document.createElement('div');
+  tableCard.className = 'ztc-ranking-card';
+
+  tableCard.innerHTML = `
+    <div class="ztc-ranking-toolbar">
+      <div class="ztc-ranking-title-wrap">
+        <h3>Programs Ranked by ZTC Offerings</h3>
+        <span class="ztc-ranking-legend">
+          Click any program to inspect required courses, Traditional-only gaps, and unscheduled classes.
+        </span>
+      </div>
+      <div class="ztc-ranking-controls">
+        <input type="text" id="ztc-search-input" class="form-control ztc-search-input" placeholder="Search program or course..." value="${appState.ztcSearchQuery || ''}">
+        <select id="ztc-degree-filter" class="form-select ztc-select">
+          <option value="all" ${degreeFilter === 'all' ? 'selected' : ''}>All Programs</option>
+          <option value="associate" ${degreeFilter === 'associate' ? 'selected' : ''}>Associate Degrees</option>
+          <option value="certificate" ${degreeFilter === 'certificate' ? 'selected' : ''}>Certificates</option>
+        </select>
+        <select id="ztc-sort-select" class="form-select ztc-select">
+          <option value="unique_ztc_desc" ${sortBy === 'unique_ztc_desc' ? 'selected' : ''}>Sort: ZTC % (Unique Classes) ↓</option>
+          <option value="sec_ztc_desc" ${sortBy === 'sec_ztc_desc' ? 'selected' : ''}>Sort: ZTC % (Sections) ↓</option>
+          <option value="lct_desc" ${sortBy === 'lct_desc' ? 'selected' : ''}>Sort: LCT % ↓</option>
+          <option value="trad_desc" ${sortBy === 'trad_desc' ? 'selected' : ''}>Sort: Traditional % ↓</option>
+          <option value="unscheduled_desc" ${sortBy === 'unscheduled_desc' ? 'selected' : ''}>Sort: Not Scheduled ↓</option>
+          <option value="title_asc" ${sortBy === 'title_asc' ? 'selected' : ''}>Sort: Program Title A–Z</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="ztc-table-scroll">
+      <table class="ztc-ranking-table">
+        <thead>
+          <tr>
+            <th>Program</th>
+            <th class="col-ztc">ZTC (Zero Cost)</th>
+            <th class="col-lct">LCT (Low Cost)</th>
+            <th class="col-trad">Traditional / Unknown</th>
+            <th class="col-missing">Not Scheduled</th>
+            <th style="width:92px; text-align:right;">Details</th>
+          </tr>
+        </thead>
+        <tbody id="ztc-ranking-tbody"></tbody>
+      </table>
+    </div>
+  `;
+
+  container.appendChild(tableCard);
+
+  const tbody = tableCard.querySelector('#ztc-ranking-tbody');
+
+  function renderRankingRows() {
+    if (!tbody) return;
+    const q = (appState.ztcSearchQuery || '').toLowerCase().trim();
+    const deg = appState.ztcDegreeFilter || 'all';
+    const currentSort = appState.ztcSortBy || 'unique_ztc_desc';
+    const currentMetric = appState.ztcMetricMode || 'both';
+
+    let list = analysis.programs.filter(p => {
+      if (deg === 'associate' && !p.isAssociate) return false;
+      if (deg === 'certificate' && p.isAssociate) return false;
+      if (q) {
+        const matchProg = p.title.toLowerCase().includes(q) || p.code.toLowerCase().includes(q) || p.id.toLowerCase().includes(q);
+        const matchCourse = p.courses.some(c => c.course.toLowerCase().includes(q));
+        if (!matchProg && !matchCourse) return false;
+      }
+      return true;
+    });
+
+    list = [...list].sort((a, b) => {
+      if (currentSort === 'sec_ztc_desc') {
+        if (Math.abs(b.secZtcPct - a.secZtcPct) > 0.01) return b.secZtcPct - a.secZtcPct;
+        if (Math.abs(b.uniqueZtcPct - a.uniqueZtcPct) > 0.01) return b.uniqueZtcPct - a.uniqueZtcPct;
+        return a.title.localeCompare(b.title);
+      }
+      if (currentSort === 'lct_desc') {
+        const diff = currentMetric === 'sections' ? (b.secLctPct - a.secLctPct) : (b.uniqueLctBestPct - a.uniqueLctBestPct);
+        if (Math.abs(diff) > 0.01) return diff;
+        return b.uniqueLctAnyPct - a.uniqueLctAnyPct;
+      }
+      if (currentSort === 'trad_desc') {
+        const diff = currentMetric === 'sections' ? (b.secTradPct - a.secTradPct) : (b.uniqueTradOnlyPct - a.uniqueTradOnlyPct);
+        if (Math.abs(diff) > 0.01) return diff;
+        return b.secTradPct - a.secTradPct;
+      }
+      if (currentSort === 'unscheduled_desc') {
+        if (b.unscheduledCourseCount !== a.unscheduledCourseCount) return b.unscheduledCourseCount - a.unscheduledCourseCount;
+        return b.unscheduledPct - a.unscheduledPct;
+      }
+      if (currentSort === 'title_asc') {
+        return a.title.localeCompare(b.title);
+      }
+      // Default: unique_ztc_desc
+      if (Math.abs(b.uniqueZtcPct - a.uniqueZtcPct) > 0.01) return b.uniqueZtcPct - a.uniqueZtcPct;
+      if (Math.abs(b.secZtcPct - a.secZtcPct) > 0.01) return b.secZtcPct - a.secZtcPct;
+      if (b.uniqueZtcCount !== a.uniqueZtcCount) return b.uniqueZtcCount - a.uniqueZtcCount;
+      return a.title.localeCompare(b.title);
+    });
+
+    if (list.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:28px; color:var(--text-muted);">No programs match the current search or filter criteria.</td></tr>`;
+      return;
+    }
+
+    function renderCostCell(uniquePct, uniqueCount, totalReq, secPct, secCount, totalSecs, colorClass, uniqueTooltip) {
+      const uPctRound = Math.round(uniquePct);
+      const sPctRound = Math.round(secPct);
+      const barPct = currentMetric === 'sections' ? secPct : uniquePct;
+
+      if (currentMetric === 'unique') {
+        return `
+          <div class="ztc-cell-stack" title="${uniqueTooltip}">
+            <div class="ztc-cell-primary ${colorClass}">
+              <strong>${uPctRound}%</strong>
+              <span class="ztc-cell-frac">${uniqueCount}/${totalReq} cls</span>
+            </div>
+            <div class="ztc-mini-track"><div class="ztc-mini-fill fill-${colorClass}" style="width:${Math.min(100, barPct).toFixed(1)}%"></div></div>
+          </div>
+        `;
+      }
+      if (currentMetric === 'sections') {
+        return `
+          <div class="ztc-cell-stack">
+            <div class="ztc-cell-primary ${colorClass}">
+              <strong>${totalSecs > 0 ? sPctRound + '%' : '—'}</strong>
+              <span class="ztc-cell-frac">${secCount}/${totalSecs} sec</span>
+            </div>
+            <div class="ztc-mini-track"><div class="ztc-mini-fill fill-${colorClass}" style="width:${Math.min(100, barPct).toFixed(1)}%"></div></div>
+          </div>
+        `;
+      }
+      // 'both'
+      return `
+        <div class="ztc-cell-stack" title="${uniqueTooltip}">
+          <div class="ztc-cell-primary ${colorClass}">
+            <strong>${uPctRound}%</strong>
+            <span class="ztc-cell-frac">${uniqueCount}/${totalReq} cls</span>
+          </div>
+          <div class="ztc-cell-secondary">
+            <span>Sec: <strong>${totalSecs > 0 ? sPctRound + '%' : '—'}</strong> (${secCount}/${totalSecs})</span>
+          </div>
+          <div class="ztc-mini-track"><div class="ztc-mini-fill fill-${colorClass}" style="width:${Math.min(100, barPct).toFixed(1)}%"></div></div>
+        </div>
+      `;
+    }
+
+    tbody.innerHTML = list.map(p => {
+      const isSelected = appState.ztcSelectedProgram === p.id;
+      const lctTooltip = p.uniqueLctAnyCount !== p.uniqueLctBestCount
+        ? `Unique classes with LCT (and no ZTC): ${p.uniqueLctBestCount}/${p.totalRequired}. Total classes with any LCT section: ${p.uniqueLctAnyCount}/${p.totalRequired}.`
+        : `Unique classes with LCT (and no ZTC): ${p.uniqueLctBestCount}/${p.totalRequired}.`;
+
+      return `
+        <tr class="ztc-prog-row ${isSelected ? 'ztc-prog-row-selected' : ''}" data-progid="${p.id.replace(/"/g, '&quot;')}">
+          <td>
+            <div class="ztc-prog-name-wrap">
+              <span class="ztc-prog-code-pill">${p.code}</span>
+              <span class="ztc-prog-title">${p.title}</span>
+            </div>
+            <div class="ztc-prog-meta">
+              <span>${p.isAssociate ? 'Associate' : 'Certificate'}</span>
+              <span>·</span>
+              <span>${p.scheduledCourseCount}/${p.totalRequired} classes scheduled</span>
+              <span>·</span>
+              <span>${p.totalSections} sections</span>
+            </div>
+          </td>
+          <td>${renderCostCell(p.uniqueZtcPct, p.uniqueZtcCount, p.totalRequired, p.secZtcPct, p.secZtcCount, p.totalSections, 'ztc', `Unique required classes offering ≥1 ZTC section: ${p.uniqueZtcCount}/${p.totalRequired}`)}</td>
+          <td>${renderCostCell(p.uniqueLctBestPct, p.uniqueLctBestCount, p.totalRequired, p.secLctPct, p.secLctCount, p.totalSections, 'lct', lctTooltip)}</td>
+          <td>${renderCostCell(p.uniqueTradOnlyPct, p.uniqueTradOnlyCount, p.totalRequired, p.secTradPct, p.secTradCount, p.totalSections, 'trad', `Unique required classes offering ONLY Traditional sections (no ZTC or LCT): ${p.uniqueTradOnlyCount}/${p.totalRequired}`)}</td>
+          <td>
+            <div class="ztc-missing-cell ${p.unscheduledCourseCount > 0 ? 'has-missing' : 'no-missing'}">
+              <strong>${p.unscheduledCourseCount}</strong> / ${p.totalRequired}
+              <span class="ztc-cell-frac">(${Math.round(p.unscheduledPct)}%)</span>
+            </div>
+          </td>
+          <td style="text-align:right;">
+            <button type="button" class="btn-ztc-inspect">${isSelected ? 'Viewing' : 'Inspect →'}</button>
+          </td>
+        </tr>
+      `;
+    }).join('');
+
+    tbody.querySelectorAll('.ztc-prog-row').forEach(row => {
+      row.addEventListener('click', () => {
+        const progId = row.getAttribute('data-progid');
+        if (appState.ztcSelectedProgram === progId) {
+          appState.ztcSelectedProgram = '';
+          appState.ztcSelectedCourse = '';
+        } else {
+          appState.ztcSelectedProgram = progId;
+          appState.ztcSelectedCourse = '';
+          appState.ztcCourseTab = 'all';
+        }
+        applyFiltersAndRender();
+        document.getElementById('ztc-detail-panel')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      });
+    });
+  }
+
+  renderRankingRows();
+
+  // Wire search in-place (preserves input focus!)
+  tableCard.querySelector('#ztc-search-input')?.addEventListener('input', (e) => {
+    appState.ztcSearchQuery = e.target.value;
+    renderRankingRows();
+  });
+
+  tableCard.querySelector('#ztc-degree-filter')?.addEventListener('change', (e) => {
+    appState.ztcDegreeFilter = e.target.value;
+    renderRankingRows();
+  });
+
+  tableCard.querySelector('#ztc-sort-select')?.addEventListener('change', (e) => {
+    appState.ztcSortBy = e.target.value;
+    renderRankingRows();
+  });
+
+  // 5. Bottom Grid View bar directly above the schedule grid
+  container.appendChild(createDashboardGridViewBar('ztcSubLayout', 'ZTC / Textbook Cost Audit'));
+}
+
 /**
  * Creates an individual Schedule Tile DOM Element with dedicated Course Code row
  * preventing text smashing, and support for Stacked Classes & GE Badges
@@ -9835,6 +10674,9 @@ async function exportAsPdf() {
     } else if (mode === 'waitlist') {
       auditContainer = document.getElementById('waitlist-coverage-container');
       auditTitle = `Waitlist Demand & Seat Capacity Audit - ${appState.filters.location || 'All Campuses'}`;
+    } else if (mode === 'ztc') {
+      auditContainer = document.getElementById('ztc-coverage-container');
+      auditTitle = `Program Textbook Cost (ZTC / LCT / Traditional) Audit - ${appState.filters.location || 'All Campuses'}`;
     }
 
     const roomContainer = document.getElementById('room-matrix-stacked');
@@ -9845,7 +10687,8 @@ async function exportAsPdf() {
       (mode === 'fasttrack' && appState.fasttrackSubLayout === 'room') ||
       (mode === 'evening' && appState.eveningSubLayout === 'room') ||
       (mode === 'efficiency' && appState.efficiencySubLayout === 'room') ||
-      (mode === 'waitlist' && appState.waitlistSubLayout === 'room');
+      (mode === 'waitlist' && appState.waitlistSubLayout === 'room') ||
+      (mode === 'ztc' && appState.ztcSubLayout === 'room');
 
     const visibleRoomCards = isRoomModeActive && roomContainer && roomContainer.style.display !== 'none'
       ? Array.from(roomContainer.querySelectorAll('.room-matrix-card'))
@@ -10438,6 +11281,11 @@ function resetAllFilters() {
   appState.programCoverageCatalogSearch = '';
   appState.programCoverageDegreeFilter = 'all';
   appState.programCoverageCatalogStatusFilter = 'all';
+  appState.ztcSelectedProgram = '';
+  appState.ztcSelectedCourse = '';
+  appState.ztcCourseTab = 'all';
+  appState.ztcSearchQuery = '';
+  appState.ztcDegreeFilter = 'all';
   appState.programCoverageCatalogSort = 'offering_desc';
   appState.waitlistActiveTab = 'all';
   appState.waitlistModalityFilter = 'all';
